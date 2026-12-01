@@ -32,7 +32,7 @@ if arguments == ['--all']:
     units.extend(['input_3ds', 'graphics_loader_3ds', 'audio_ndsp_3ds', 'video_unavailable_3ds'])
 flags = ['-march=armv6k', '-mtune=mpcore', '-mfloat-abi=hard', '-mtp=soft',
          '-std=gnu++20', '-O3', '-g', '-fomit-frame-pointer', '-flto=auto',
-         '-fno-math-errno', '-fno-trapping-math',
+         '-fno-math-errno', '-fno-trapping-math', '-freciprocal-math', '-fno-signed-zeros',
          '-ffunction-sections', '-fdata-sections',
          '-fno-strict-aliasing', '-fpermissive', '-D__3DS__', '-DGLM_FORCE_PURE',
          '-DGLFW_INCLUDE_NONE', '-I' + str(ROOT / 'Libraries/include'),

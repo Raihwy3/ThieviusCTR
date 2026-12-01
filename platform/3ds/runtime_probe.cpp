@@ -174,7 +174,7 @@ int main() {
         extern void CanePrefetchLevel3ds(LEVELINFO*,const std::string&);
         LEVELINFO* level=nullptr;
         bool firstLevelFrame=false;
-        u64 last=osGetTime(),report=last;u64 updateTicks=0,simTicks=0;unsigned frames=0;bool missionComplete=false;bool announcedAttract=false;u32 previousHeld=0;int lastState=-1;
+        u64 lastSimTick=svcGetSystemTick(),report=osGetTime();u64 updateTicks=0,simTicks=0;unsigned frames=0;bool missionComplete=false;bool announcedAttract=false;u32 previousHeld=0;int lastState=-1;
         auto playPendingMovies=[&]() {
             bool played=false;
             if(CaneHasPendingMovie3ds() && g_wipe.wipes!=WIPES_WipingOut) {
@@ -202,7 +202,7 @@ int main() {
                 hidScanInput();
                 previousHeld=hidKeysHeld();
                 ResyncClockTick(&g_clock);
-                last=osGetTime();
+                lastSimTick=svcGetSystemTick();
                 played=true;
             }
             if(played) {
@@ -245,7 +245,7 @@ int main() {
                         char msg[160];
                         snprintf(msg,sizeof msg,"Level 0x%03X (%s) is unavailable on SD. Select + START exits.",pending->levelID,pending->levelName.c_str());
                         stage(msg);
-                        ResyncClockTick(&g_clock);last=osGetTime();
+                        ResyncClockTick(&g_clock);lastSimTick=svcGetSystemTick();
                         perfMonitor.resetWindow();
                         continue;
                     }
@@ -257,7 +257,7 @@ int main() {
                         (unsigned long long)(osGetTime()-loadWorld),(unsigned long long)(osGetTime()-loadStart),unsigned(pending->levelID));
                     level=pending;g_psw->ambOwners.reserve(128);lastState=g_pjt?int(g_pjt->jts):-1;
                     firstLevelFrame=true;
-                    ResyncClockTick(&g_clock);last=osGetTime();
+                    ResyncClockTick(&g_clock);lastSimTick=svcGetSystemTick();
                     perfMonitor.resetWindow();simTicks=0;updateTicks=0;
                     perfMonitor.updateIfDue(
                         level->levelName.c_str(),unsigned(level->levelID),
@@ -275,12 +275,16 @@ int main() {
                 titleMasterVolume=GetMasterVolume();SetMasterVolume(0);CaneDiscardStartupSounds3ds();skippingTitle=true;
                 stage("Advancing startup script without rendering the intro");
             }
-            const u64 wallNow=osGetTime();
-            const u64 now=fastTitle?last+33*64:wallNow;
-            if(!fastTitle && now-last>100)last=now-100;
+            constexpr u64 kSimStepTicks=268111856ull/30ull;
+            const u64 now=osGetTime();
+            const u64 nowTick=fastTitle?(lastSimTick+kSimStepTicks*64ull):svcGetSystemTick();
+            if(!fastTitle && nowTick-lastSimTick>kSimStepTicks*2ull)lastSimTick=nowTick-kSimStepTicks*2ull;
+            const bool snapSingle30=!fastTitle && CaneRenderCap3ds()<=30 &&
+                (nowTick-lastSimTick)>=kSimStepTicks &&
+                (nowTick-lastSimTick)<(kSimStepTicks+kSimStepTicks/4ull);
             const u64 simT0=svcGetSystemTick();
-            for(unsigned step=0;!missionComplete && g_psw && now-last>=33 && step<(fastTitle?64u:3u);++step) {
-                last+=33;
+            for(unsigned step=0;!missionComplete && g_psw && nowTick-lastSimTick>=kSimStepTicks && step<(fastTitle?64u:2u);++step) {
+                lastSimTick=snapSingle30?nowTick:(lastSimTick+kSimStepTicks);
                 g_joy.Update(nullptr);
                 UpdateUi(&g_ui);
                 UpdateGameState(g_clock.dt);
@@ -332,7 +336,7 @@ int main() {
                 }
                 if((fastTitle && startupTitleReached) || g_transition.m_fPending || (CaneHasPendingMovie3ds() && g_wipe.wipes!=WIPES_WipingOut))break;
             }
-            if(fastTitle)last=osGetTime();
+            if(fastTitle)lastSimTick=svcGetSystemTick();
             if(skippingTitle && startupTitleReached) {
                 CaneDiscardStartupSounds3ds();SetMasterVolume(titleMasterVolume);skippingTitle=false;ResyncClockTick(&g_clock);
                 stage("Startup script ready at original title menu");

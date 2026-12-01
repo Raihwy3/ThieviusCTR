@@ -24,7 +24,7 @@ constexpr int kTable[8][4] = {
 inline int clamp255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
 
 struct HalfResult {
-    uint64_t err = UINT64_MAX;
+    uint32_t err = UINT32_MAX;
     int t = 0;
     uint8_t sel[8]{};
 };
@@ -32,17 +32,22 @@ struct HalfResult {
 HalfResult bestHalf(const int pxRGB[8][3], int baseR, int baseG, int baseB) {
     HalfResult best;
     for (int t = 0; t < 8; ++t) {
-        uint64_t sumErr = 0;
+        int cr[4], cg[4], cb[4];
+        for (int s = 0; s < 4; ++s) {
+            const int d = kTable[t][s];
+            cr[s] = clamp255(baseR + d);
+            cg[s] = clamp255(baseG + d);
+            cb[s] = clamp255(baseB + d);
+        }
+        uint32_t sumErr = 0;
         uint8_t sels[8]{};
         for (int i = 0; i < 8; ++i) {
-            uint32_t bestPxErr = UINT32_MAX;
-            uint8_t bestS = 0;
             const int pr = pxRGB[i][0], pg = pxRGB[i][1], pb = pxRGB[i][2];
-            for (int s = 0; s < 4; ++s) {
-                const int d = kTable[t][s];
-                const int dr = clamp255(baseR + d) - pr;
-                const int dg = clamp255(baseG + d) - pg;
-                const int db = clamp255(baseB + d) - pb;
+            int dr = cr[0] - pr, dg = cg[0] - pg, db = cb[0] - pb;
+            uint32_t bestPxErr = uint32_t(dr * dr + dg * dg + db * db);
+            uint8_t bestS = 0;
+            for (int s = 1; s < 4; ++s) {
+                dr = cr[s] - pr; dg = cg[s] - pg; db = cb[s] - pb;
                 const uint32_t e = uint32_t(dr * dr + dg * dg + db * db);
                 if (e < bestPxErr) {
                     bestPxErr = e;
@@ -63,7 +68,7 @@ HalfResult bestHalf(const int pxRGB[8][3], int baseR, int baseG, int baseB) {
 }
 
 uint64_t encodeBlock4x4(const uint8_t* rgb, int strideBytes) {
-    uint64_t bestTotal = UINT64_MAX;
+    uint32_t bestTotal = UINT32_MAX;
     uint32_t bestLo = 0, bestHi = 0;
 
     for (int flip = 0; flip < 2; ++flip) {
@@ -102,7 +107,7 @@ uint64_t encodeBlock4x4(const uint8_t* rgb, int strideBytes) {
             }
             const HalfResult r0 = bestHalf(sub[0], exp[0][0], exp[0][1], exp[0][2]);
             const HalfResult r1 = bestHalf(sub[1], exp[1][0], exp[1][1], exp[1][2]);
-            const uint64_t err = r0.err + r1.err;
+            const uint32_t err = r0.err + r1.err;
             if (err < bestTotal) {
                 bestTotal = err;
                 uint32_t lsb = 0, msb = 0;
@@ -249,20 +254,34 @@ static bool loadBundle(const char* path,uint64_t fingerprint,std::vector<Prepare
     return ok;
 }
 static void saveBundle(const char* path,uint64_t fingerprint,const std::vector<PreparedImage>& images) {
-    char temp[192];std::snprintf(temp,sizeof temp,"%s.tmp",path);
-    FILE* file=std::fopen(temp,"wb");if(!file)return;
-    uint64_t count=0;for(const auto& image:images)for(const auto& texture:image)if(!texture.data.empty())++count;
+    uint64_t count=0;
+    size_t totalBytes=sizeof(uint64_t)*4+sizeof(uint64_t);
+    for(const auto& image:images)for(const auto& texture:image)if(!texture.data.empty()) {
+        ++count;
+        totalBytes+=sizeof(uint32_t)*4+texture.data.size();
+    }
+    std::vector<uint8_t> blob;
+    blob.reserve(totalBytes);
+    auto append=[&](const void* src,size_t len) {
+        const auto* p=static_cast<const uint8_t*>(src);
+        blob.insert(blob.end(),p,p+len);
+    };
     const uint64_t header[4]={0x3154455443545255ull,fingerprint,uint64_t(images.size()),count};
-    bool ok=std::fwrite(header,1,sizeof header,file)==sizeof header;
+    append(header,sizeof header);
     uint64_t digest=14695981039346656037ull;
-    for(size_t image=0;ok && image<images.size();++image)for(unsigned variant=0;variant<2;++variant) {
+    for(size_t image=0;image<images.size();++image)for(unsigned variant=0;variant<2;++variant) {
         const auto& texture=images[image][variant];if(texture.data.empty())continue;
         const uint32_t record[4]={uint32_t(image),variant,(texture.width<<16)|texture.height,uint32_t(texture.data.size())};
-        ok=ok && std::fwrite(record,1,sizeof record,file)==sizeof record && std::fwrite(texture.data.data(),1,texture.data.size(),file)==texture.data.size();
+        append(record,sizeof record);
+        append(texture.data.data(),texture.data.size());
         digest=hashBytes(reinterpret_cast<const uint8_t*>(record),sizeof record,digest);
         digest=hashBytes(texture.data.data(),texture.data.size(),digest);
     }
-    ok=ok && std::fwrite(&digest,1,sizeof digest,file)==sizeof digest;
+    append(&digest,sizeof digest);
+    char temp[192];std::snprintf(temp,sizeof temp,"%s.tmp",path);
+    FILE* file=std::fopen(temp,"wb");if(!file)return;
+    std::setvbuf(file,nullptr,_IONBF,0);
+    bool ok=std::fwrite(blob.data(),1,blob.size(),file)==blob.size();
     ok=std::fclose(file)==0 && ok;
     if(ok) {std::remove(path);if(std::rename(temp,path)!=0)std::remove(temp);}
     else std::remove(temp);

@@ -5,16 +5,44 @@
 #include "hide.h"
 #include "cm.h"
 
+#ifdef __3DS__
+extern "C" uint64_t svcGetSystemTick(void);
+struct CaneUpdateSwProfile3ds {
+    uint64_t real = 0;
+    uint64_t objs = 0;
+    uint64_t xp = 0;
+    uint64_t solve = 0;
+    uint64_t post = 0;
+    uint64_t tail = 0;
+    uint32_t calls = 0;
+};
+CaneUpdateSwProfile3ds g_caneUpdateSwProf{};
+#endif
+
 void UpdateSw(SW* psw, float dt)
 {
+#ifdef __3DS__
+    const uint64_t t0 = svcGetSystemTick();
+#endif
     UpdateSwRealClock(psw, g_clock.dtReal);
+#ifdef __3DS__
+    const uint64_t tReal = svcGetSystemTick();
+    g_caneUpdateSwProf.real += (tReal - t0);
+    uint64_t tCur = tReal;
+#endif
 
     if (g_clock.dt != 0.0f)
     {
         UpdateSwObjects(psw, g_clock.dt);
         UpdateSwPosWorldPrev(psw);
+#ifdef __3DS__
+        { const uint64_t tNow = svcGetSystemTick(); g_caneUpdateSwProf.objs += (tNow - tCur); tCur = tNow; }
+#endif
 
         RecalcSwXpAll(psw, 0);
+#ifdef __3DS__
+        { const uint64_t tNow = svcGetSystemTick(); g_caneUpdateSwProf.xp += (tNow - tCur); tCur = tNow; }
+#endif
         SolveSw(psw, g_clock.dt, 1);
 
         // Update pivots for busy physical objects.
@@ -40,9 +68,18 @@ void UpdateSw(SW* psw, float dt)
 
             s_pdliFirst = dli.m_pdliNext;
         }
+#ifdef __3DS__
+        { const uint64_t tNow = svcGetSystemTick(); g_caneUpdateSwProf.solve += (tNow - tCur); tCur = tNow; }
+#endif
 
         RecalcSwXpAll(psw, 1);
+#ifdef __3DS__
+        { const uint64_t tNow = svcGetSystemTick(); g_caneUpdateSwProf.xp += (tNow - tCur); tCur = tNow; }
+#endif
         SolveSw(psw, g_clock.dt, 6);
+#ifdef __3DS__
+        { const uint64_t tNow = svcGetSystemTick(); g_caneUpdateSwProf.solve += (tNow - tCur); tCur = tNow; }
+#endif
 
         // Resolve active ALOs.
         DLI dliBusy{};
@@ -116,6 +153,9 @@ void UpdateSw(SW* psw, float dt)
         ProcessSwSpliceScheduledCallbacks(psw, g_clock.dt);
         ProcessSwCallbacks(psw);
         UpdateShaders(g_clock.dt);
+#ifdef __3DS__
+        { const uint64_t tNow = svcGetSystemTick(); g_caneUpdateSwProf.post += (tNow - tCur); tCur = tNow; }
+#endif
 
 	}
 
@@ -153,6 +193,10 @@ void UpdateSw(SW* psw, float dt)
     }
 
     UpdateSwDarkening(psw, g_clock.dtReal);
+#ifdef __3DS__
+    g_caneUpdateSwProf.tail += (svcGetSystemTick() - tCur);
+    ++g_caneUpdateSwProf.calls;
+#endif
 }
 
 void UpdateSwRealClock(SW* psw, float dt)

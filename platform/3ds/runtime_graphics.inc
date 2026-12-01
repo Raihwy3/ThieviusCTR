@@ -171,6 +171,16 @@ void CaneSubmitNative(const RPL& packet) {
     }
     canePackets.push_back({packet.pglob,packet.palo,packet.ro.model,packet.ro.uAlpha,packet.rp,packet.z,packet.ro.darken,packet.ro.fDynamic!=0 || caneTvContext || packet.rp==RP_WorldMap,liveLight || caneTvContext,caneTvContext});
 }
+struct CaneUpdateSwProfile3ds {
+    uint64_t real;
+    uint64_t objs;
+    uint64_t xp;
+    uint64_t solve;
+    uint64_t post;
+    uint64_t tail;
+    uint32_t calls;
+};
+extern CaneUpdateSwProfile3ds g_caneUpdateSwProf;
 class CaneRuntimeGraphics {
     struct Vertex {float position[3];uint8_t color[4];float uv[2];};
     static_assert(sizeof(Vertex)==24 && offsetof(Vertex,color)==12 && offsetof(Vertex,uv)==16);
@@ -368,9 +378,16 @@ class CaneRuntimeGraphics {
     size_t vramTextureBytes=0,fcramTextureBytes=0,textureSavedBytes=0;
     static size_t vramTextureBudget(int mode) {
         if(mode==0)return 4096u*1024u;
+        if(mode==2)return 3840u*1024u;
         if(mode==3)return 1280u*1024u;
-        if(mode==6)return 1792u*1024u;
+        if(mode==6)return 2560u*1024u;
         return 3456u*1024u;
+    }
+    static u32 topTargetTransferFor(int mode) {
+        const bool rgb565=(mode==2 || mode==6);
+        return GX_TRANSFER_IN_FORMAT(rgb565?GX_TRANSFER_FMT_RGB565:GX_TRANSFER_FMT_RGBA8)|
+               GX_TRANSFER_OUT_FORMAT(rgb565?GX_TRANSFER_FMT_RGB565:GX_TRANSFER_FMT_RGB8)|
+               GX_TRANSFER_SCALING(mode==6?GX_TRANSFER_SCALE_X:GX_TRANSFER_SCALE_NO);
     }
     static size_t vramTextureHeadroom(int mode) {
         return mode==3?384u*1024u:512u*1024u;
@@ -478,6 +495,25 @@ class CaneRuntimeGraphics {
     Worker workers[kMaxWorkers];
     unsigned workerCount=0;
     uint32_t poolStop=0;
+    // Background progressive ETC1 encoder for worlds without a prebuilt cache bundle.
+    struct EtcJob {int image;unsigned width,height;std::vector<uint8_t> rgb;};
+    struct EtcDone {int image;unsigned width,height;std::vector<uint8_t> etc1;};
+    struct DeferredTexDelete {C3D_Tex tex;bool inVram;size_t bytes;uint32_t retireFrame;};
+    Thread etcThread=nullptr;
+    LightLock etcLock{};
+    LightEvent etcWake{};
+    bool etcSyncInit=false;
+    uint32_t etcStop=0;
+    bool etcBgActive=false;
+    uint64_t etcBundleFingerprint=0;
+    std::string etcBundlePath;
+    std::vector<EtcJob> etcPending;
+    std::vector<EtcDone> etcReady;
+    std::vector<cane_texture_etc::PreparedImage> etcBundleAccum;
+    std::vector<uint8_t> etcQueued;
+    std::vector<DeferredTexDelete> deferredTexDeletes;
+    unsigned etcEncodedThisLevel=0;
+    unsigned etcPromotedThisLevel=0;
     WaveMode waveMode=WaveMode::None;
     uint32_t waveNextJob=0,waveTotalJobs=0;
     std::vector<CelJob> celJobs;
@@ -658,7 +694,9 @@ class CaneRuntimeGraphics {
             atlasKey=cane_texture_etc::hashBytes(source.diffuseTexture.data(),source.diffuseTexture.size(),atlasKey);
             for(const auto& entry:sharedAtlases)if(entry.key==atlasKey && entry.pixels.size()==bytes) {sharedPixels=&entry.pixels;break;}
         }
-        const bool useMipmaps=!atlas && !textAtlas && !controllerAtlas &&
+        const bool vramTight=(vramTextureBytes*4u)>=(vramTextureBudget(displayMode)*3u);
+        const bool pendingEtcMipSkip=etcBgActive && !smoothAlpha && width<=128 && height<=128;
+        const bool useMipmaps=!atlas && !textAtlas && !controllerAtlas && !vramTight && !pendingEtcMipSkip &&
             fmt!=GPU_ETC1 && (fmt==GPU_RGBA5551 || fmt==GPU_RGBA4) &&
             width>=16 && height>=16;
         const int maxLevel=useMipmaps?std::min(2,C3D_TexCalcMaxLevel(width,height)):0;
@@ -703,23 +741,47 @@ class CaneRuntimeGraphics {
             std::fprintf(stderr,"Shared atlas cache hit: %ux%u (%lu KiB retained)\n",width,height,(unsigned long)(sharedAtlasBytes/1024));
         }
         else if(!compressed.empty())std::memcpy(out,compressed.data(),compressed.size());
-        else for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x) {
-            unsigned sx=x*source.bmpWidth/width,sy=y*source.bmpHeight/height;
-            auto p=pixel(source,sx,sy);
-            unsigned index=((y/8)*(width/8)+x/8)*64+morton(x,y);
-            // Preserve the full-resolution atlas and its alpha ramp.
-            // Retain the lighter stroke edge without spatial averaging.
-            unsigned textCoverage=p[3];
-            if(textAtlas && textCoverage) {
-                const unsigned edge=std::min({textCoverage,
-                    unsigned(pixel(source,sx?sx-1:sx,sy)[3]),
-                    unsigned(pixel(source,std::min(sx+1,unsigned(source.bmpWidth-1)),sy)[3]),
-                    unsigned(pixel(source,sx,sy?sy-1:sy)[3]),
-                    unsigned(pixel(source,sx,std::min(sy+1,unsigned(source.bmpHeight-1)))[3])});
-                textCoverage=(textCoverage+3*edge+2)/4;
+        else {
+            const bool wantEtc=etcBgActive && !atlas && !textAtlas && !controllerAtlas && !smoothAlpha &&
+                fmt!=GPU_ETC1 && width>=8 && height>=8 && width<=128 && height<=128 &&
+                size_t(image)<etcQueued.size() && !etcQueued[image];
+            std::vector<uint8_t> etcRgb;
+            if(wantEtc)etcRgb.resize(size_t(width)*height*3u);
+            bool allOpaque=wantEtc;
+            for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x) {
+                unsigned sx=x*source.bmpWidth/width,sy=y*source.bmpHeight/height;
+                auto p=pixel(source,sx,sy);
+                if(allOpaque) {
+                    if(p[3]<255) {allOpaque=false;}
+                    else {
+                        const size_t rgbOff=(size_t(y)*width+x)*3u;
+                        etcRgb[rgbOff+0]=p[0];etcRgb[rgbOff+1]=p[1];etcRgb[rgbOff+2]=p[2];
+                    }
+                }
+                unsigned index=((y/8)*(width/8)+x/8)*64+morton(x,y);
+                // Preserve the full-resolution atlas and its alpha ramp.
+                // Retain the lighter stroke edge without spatial averaging.
+                unsigned textCoverage=p[3];
+                if(textAtlas && textCoverage) {
+                    const unsigned edge=std::min({textCoverage,
+                        unsigned(pixel(source,sx?sx-1:sx,sy)[3]),
+                        unsigned(pixel(source,std::min(sx+1,unsigned(source.bmpWidth-1)),sy)[3]),
+                        unsigned(pixel(source,sx,sy?sy-1:sy)[3]),
+                        unsigned(pixel(source,sx,std::min(sy+1,unsigned(source.bmpHeight-1)))[3])});
+                    textCoverage=(textCoverage+3*edge+2)/4;
+                }
+                out[index]=textAtlas?uint16_t(((p[3]?unsigned(p[0]):glyphInk)<<8)|textCoverage):smoothAlpha?uint16_t((p[0]>>4)<<12|(p[1]>>4)<<8|(p[2]>>4)<<4|(p[3]>>4)):
+                    uint16_t((p[0]>>3)<<11|(p[1]>>3)<<6|(p[2]>>3)<<1|(p[3]>=64));
             }
-            out[index]=textAtlas?uint16_t(((p[3]?unsigned(p[0]):glyphInk)<<8)|textCoverage):smoothAlpha?uint16_t((p[0]>>4)<<12|(p[1]>>4)<<8|(p[2]>>4)<<4|(p[3]>>4)):
-                uint16_t((p[0]>>3)<<11|(p[1]>>3)<<6|(p[2]>>3)<<1|(p[3]>=64));
+            if(allOpaque) {
+                etcQueued[image]=1;
+                LightLock_Lock(&etcLock);
+                if(etcPending.size()<96u) {
+                    etcPending.push_back({image,width,height,std::move(etcRgb)});
+                    LightEvent_Signal(&etcWake);
+                }
+                LightLock_Unlock(&etcLock);
+            }
         }
         if(sharedEligible && !sharedPixels) {
             // Optional reuse must never prevent a level from loading.
@@ -978,15 +1040,32 @@ class CaneRuntimeGraphics {
                     if(pl.fDynamic && !packet.dynamic && !packet.liveLight)continue;
                     sc.meshLights.push_back(pl);
                 }
+                const size_t maxLocalLights=forceOneTex?2u:4u;
+                size_t localCount=0;
+                float localDistSq[4]{};
+                size_t localSlot[4]{};
                 for(size_t li=frameDirLightCount;li<nLights;++li) {
                     const PreLight& pl=frameLights[li];
                     if(packet.dynamic && pl.fExcludeDynamic)continue;
                     if(pl.fDynamic && !packet.dynamic && !packet.liveLight)continue;
                     const float reach=radius+pl.maxR;
                     if(std::abs(center.x-pl.pos.x)>reach || std::abs(center.y-pl.pos.y)>reach || std::abs(center.z-pl.pos.z)>reach)continue;
-                    if(glm::distance2(center,pl.pos)>reach*reach)continue;
+                    const float d2=glm::distance2(center,pl.pos);
+                    if(d2>reach*reach)continue;
                     needWorld=true;
-                    sc.meshLights.push_back(pl);
+                    if(localCount<maxLocalLights) {
+                        localDistSq[localCount]=d2;
+                        localSlot[localCount]=sc.meshLights.size();
+                        sc.meshLights.push_back(pl);
+                        ++localCount;
+                    } else {
+                        size_t worst=0;
+                        for(size_t k=1;k<maxLocalLights;++k)if(localDistSq[k]>localDistSq[worst])worst=k;
+                        if(d2<localDistSq[worst]) {
+                            localDistSq[worst]=d2;
+                            sc.meshLights[localSlot[worst]]=pl;
+                        }
+                    }
                 }
             }
         }
@@ -1719,6 +1798,185 @@ class CaneRuntimeGraphics {
     static C3D_Mtx matrix(const glm::mat4& source) {
         C3D_Mtx result;for(unsigned row=0;row<4;++row)for(unsigned col=0;col<4;++col)result.r[row].c[3-col]=source[col][row];return result;
     }
+    static void etcWorkerEntry(void* arg) {
+        auto* g=static_cast<CaneRuntimeGraphics*>(arg);
+        for(;;) {
+            EtcJob job{};
+            bool hasJob=false;
+            LightLock_Lock(&g->etcLock);
+            if(!g->etcPending.empty()) {
+                job=std::move(g->etcPending.back());
+                g->etcPending.pop_back();
+                hasJob=true;
+            }
+            LightLock_Unlock(&g->etcLock);
+            if(!hasJob) {
+                if(__atomic_load_n(&g->etcStop,__ATOMIC_ACQUIRE))break;
+                LightEvent_Wait(&g->etcWake);
+                continue;
+            }
+            std::vector<uint8_t> etc1(size_t(job.width)*job.height/2u);
+            cane_texture_etc::encodeFrame(job.rgb.data(),etc1.data(),int(job.width),int(job.height));
+            LightLock_Lock(&g->etcLock);
+            g->etcReady.push_back({job.image,job.width,job.height,std::move(etc1)});
+            LightLock_Unlock(&g->etcLock);
+            if(__atomic_load_n(&g->etcStop,__ATOMIC_ACQUIRE))break;
+        }
+    }
+    void startEtcBg(uint64_t fingerprint,const std::string& bundlePath,size_t imageCount,const std::vector<cane_texture_etc::PreparedImage>* preloaded=nullptr) {
+        stopEtcBg(false);
+        if(!etcSyncInit) {
+            LightLock_Init(&etcLock);
+            LightEvent_Init(&etcWake,RESET_ONESHOT);
+            etcSyncInit=true;
+        }
+        etcBundleFingerprint=fingerprint;
+        etcBundlePath=bundlePath;
+        etcBundleAccum.assign(imageCount,{});
+        etcQueued.assign(imageCount,0);
+        if(preloaded) {
+            const size_t n=std::min(imageCount,preloaded->size());
+            for(size_t i=0;i<n;++i) {
+                if(!(*preloaded)[i][0].data.empty() || !(*preloaded)[i][1].data.empty()) {
+                    etcBundleAccum[i]=(*preloaded)[i];
+                    etcQueued[i]=1;
+                }
+            }
+        }
+        etcPending.clear();
+        etcReady.clear();
+        etcEncodedThisLevel=0;
+        etcPromotedThisLevel=0;
+        __atomic_store_n(&etcStop,0u,__ATOMIC_RELEASE);
+        bool isNew3ds=false;
+        APT_CheckNew3DS(&isNew3ds);
+        const int coreId=isNew3ds?2:1;
+        // Strictly lower priority than main (0x30), audio (0x2F), and render workers (0x32).
+        etcThread=threadCreate(etcWorkerEntry,this,48*1024,0x3E,coreId,false);
+        etcBgActive=(etcThread!=nullptr);
+        if(etcBgActive) {
+            std::fprintf(stderr,"Texture cache: background ETC1 encoder started on core %d (%s)\n",coreId,preloaded?"incremental":"cold");
+        }
+    }
+    void stopEtcBg(bool saveBundleToSd) {
+        if(etcThread) {
+            __atomic_store_n(&etcStop,1u,__ATOMIC_RELEASE);
+            LightEvent_Signal(&etcWake);
+            threadJoin(etcThread,U64_MAX);
+            threadFree(etcThread);
+            etcThread=nullptr;
+        }
+        if(etcSyncInit) {
+            LightLock_Lock(&etcLock);
+            for(auto& done:etcReady) {
+                if(done.image>=0 && size_t(done.image)<etcBundleAccum.size() && !done.etc1.empty()) {
+                    if(etcBundleAccum[done.image][0].data.empty())++etcEncodedThisLevel;
+                    etcBundleAccum[done.image][0]={done.width,done.height,std::move(done.etc1)};
+                }
+            }
+            etcReady.clear();
+            etcPending.clear();
+            LightLock_Unlock(&etcLock);
+        }
+        if(saveBundleToSd && etcEncodedThisLevel>0 && !etcBundlePath.empty()) {
+            mkdir("sdmc:/3ds/ThieviusCTR/Cache",0777);
+            mkdir("sdmc:/3ds/ThieviusCTR/Cache/Textures",0777);
+            const u64 t0=osGetTime();
+            cane_texture_etc::saveBundle(etcBundlePath.c_str(),etcBundleFingerprint,etcBundleAccum);
+            std::fprintf(stderr,"Texture cache: saved %u ETC1 textures (%u promoted live) in %llu ms\n",
+                etcEncodedThisLevel,etcPromotedThisLevel,(unsigned long long)(osGetTime()-t0));
+        }
+        etcBundleAccum.clear();etcBundleAccum.shrink_to_fit();
+        etcQueued.clear();etcQueued.shrink_to_fit();
+        etcBundlePath.clear();
+        etcBundleFingerprint=0;
+        etcEncodedThisLevel=0;
+        etcPromotedThisLevel=0;
+        etcBgActive=false;
+    }
+    void drainEtcUpgrades() {
+        if(!deferredTexDeletes.empty()) {
+            size_t writeIdx=0;
+            for(size_t i=0;i<deferredTexDeletes.size();++i) {
+                auto& d=deferredTexDeletes[i];
+                if(frame>=d.retireFrame) {
+                    C3D_TexDelete(&d.tex);
+                    if(d.inVram) {--vramTexCount;vramTextureBytes-=d.bytes;}
+                    else {--fcramTexCount;fcramTextureBytes-=d.bytes;}
+                } else {
+                    if(writeIdx!=i)deferredTexDeletes[writeIdx]=d;
+                    ++writeIdx;
+                }
+            }
+            deferredTexDeletes.resize(writeIdx);
+        }
+        if(!etcBgActive)return;
+        std::vector<EtcDone> batch;
+        LightLock_Lock(&etcLock);
+        const size_t take=std::min<size_t>(etcReady.size(),2u);
+        if(take>0) {
+            batch.reserve(take);
+            for(size_t i=0;i<take;++i) {
+                batch.push_back(std::move(etcReady.back()));
+                etcReady.pop_back();
+            }
+        }
+        LightLock_Unlock(&etcLock);
+        if(batch.empty())return;
+        for(auto& done:batch) {
+            if(done.image<0 || size_t(done.image)>=etcBundleAccum.size() || done.etc1.empty())continue;
+            if(etcBundleAccum[done.image][0].data.empty())++etcEncodedThisLevel;
+            etcBundleAccum[done.image][0]={done.width,done.height,done.etc1};
+            if(size_t(done.image)>=textures.size() || !textures[done.image].loaded) {
+                if(size_t(done.image)<preparedImages.size()) {
+                    preparedImages[done.image][0]={done.width,done.height,std::move(done.etc1)};
+                }
+                continue;
+            }
+            auto& slotEntry=textures[done.image];
+            if(slotEntry.tex.fmt==GPU_ETC1)continue;
+            const size_t oldBytes=C3D_TexCalcTotalSize(slotEntry.tex.size,slotEntry.tex.maxLevel);
+            const size_t newBytes=done.etc1.size();
+            const bool oldInVram=slotEntry.inVram;
+            C3D_Tex oldTex=slotEntry.tex;
+            C3D_Tex newTex{};
+            bool inVram=false;
+            if(vramTextureBytes+newBytes<=vramTextureBudget(displayMode) &&
+               vramSpaceFree()>=newBytes+vramTextureHeadroom(displayMode)) {
+                C3D_TexInitParams params{u16(done.width),u16(done.height),0,GPU_ETC1,GPU_TEX_2D,true};
+                inVram=C3D_TexInitWithParams(&newTex,nullptr,params);
+            }
+            if(!inVram) {
+                C3D_TexInitParams params{u16(done.width),u16(done.height),0,GPU_ETC1,GPU_TEX_2D,false};
+                if(!C3D_TexInitWithParams(&newTex,nullptr,params))continue;
+            }
+            slotEntry.tex=newTex;slotEntry.inVram=inVram;
+            if(inVram) {
+                if(newBytes>texStageBytes) {
+                    if(texStage)linearFree(texStage);
+                    texStage=static_cast<uint16_t*>(linearAlloc(newBytes));
+                    texStageBytes=texStage?newBytes:0;
+                }
+                if(texStage) {
+                    std::memcpy(texStage,done.etc1.data(),newBytes);
+                    GSPGPU_FlushDataCache(texStage,newBytes);
+                    C3D_TexLoadImage(&slotEntry.tex,texStage,GPU_TEXFACE_2D,0);
+                }
+                ++vramTexCount;vramTextureBytes+=newBytes;
+            } else {
+                std::memcpy(slotEntry.tex.data,done.etc1.data(),newBytes);
+                C3D_TexFlush(&slotEntry.tex);
+                ++fcramTexCount;fcramTextureBytes+=newBytes;
+            }
+            C3D_TexSetFilter(&slotEntry.tex,GPU_LINEAR,GPU_LINEAR);
+            C3D_TexSetWrap(&slotEntry.tex,GPU_REPEAT,GPU_REPEAT);
+            // Retire old texture 2 frames later so the in-flight GPU frame
+            // finishes reading it without needing a blocking C3D_FrameSync().
+            deferredTexDeletes.push_back({oldTex,oldInVram,oldBytes,frame+2u});
+            ++etcTexCount;++etcPromotedThisLevel;
+            if(oldBytes>newBytes)textureSavedBytes+=(oldBytes-newBytes);
+        }
+    }
 public:
     unsigned packetCount=0,triangleCount=0,hudVertexCount=0,drawCallCount=0;float cpuMs=0,drawCmdMs=0,frameMs=0,gpuMs=0,updateMs=0;
     void attachBottomConsole(PrintConsole* console,const uint32_t* genPtr=nullptr) {
@@ -1736,21 +1994,10 @@ public:
         std::fprintf(stderr,"Bottom HUD target: %s\n",caneBottomAvailable?"ready":"unavailable; using monitor");
     }
     template<class Progress> bool prepareTextureCache(const std::string& worldPath,Progress progress) {
+        stopEtcBg(false);
         const u64 start=osGetTime();
         std::fprintf(stderr,"Preparing texture cache: %lu images\n",(unsigned long)g_abmp.size());
-        // ISO-only installs have no generated bundle. Do not hash every pixel
-        // merely to construct the name of a file that cannot exist.
-        bool hasBundles=false;
-        if(DIR* directory=opendir("sdmc:/3ds/ThieviusCTR/Cache/Textures")) {
-            while(auto* entry=readdir(directory))if(std::strncmp(entry->d_name,"world-v1-",9)==0) {hasBundles=true;break;}
-            closedir(directory);
-        }
         preparedImages.clear();
-        if(!hasBundles) {
-            progress(unsigned(g_abmp.size()),unsigned(g_abmp.size()));
-            std::fprintf(stderr,"Texture cache: no bundles; skipped pixel hashing (%llu ms)\n",(unsigned long long)(osGetTime()-start));
-            return true;
-        }
         // Remember the content fingerprint against the source file's identity.
         // A changed BRX or changed texture descriptors invalidates this index.
         struct stat sourceStat{};
@@ -1778,28 +2025,32 @@ public:
             fingerprint=cane_texture_etc::hashBytes(source.diffuseTexture.data(),source.diffuseTexture.size(),fingerprint);
         }
         if(canIndex && !indexed) {
+            mkdir("sdmc:/3ds/ThieviusCTR/Cache",0777);
+            mkdir("sdmc:/3ds/ThieviusCTR/Cache/Textures",0777);
             record[0]=0x3158444943545255ull;record[1]=identity;record[2]=fingerprint;
             record[3]=cane_texture_etc::hashBytes(reinterpret_cast<const uint8_t*>(record),3*sizeof(uint64_t));
             char temp[176];std::snprintf(temp,sizeof temp,"%s.tmp",indexPath);
             if(FILE* output=std::fopen(temp,"wb")) {
                 bool ok=std::fwrite(record,1,sizeof record,output)==sizeof record;
                 ok=std::fclose(output)==0 && ok;
-                if(!ok || std::rename(temp,indexPath)!=0)std::remove(temp);
+                if(ok) {std::remove(indexPath);if(std::rename(temp,indexPath)!=0)std::remove(temp);}
+                else std::remove(temp);
             }
         }
         std::fprintf(stderr,"Texture cache lookup: %s (%llu ms)\n",indexed?"index hit":"pixel fingerprint",(unsigned long long)(osGetTime()-start));
         char bundle[160];std::snprintf(bundle,sizeof bundle,"sdmc:/3ds/ThieviusCTR/Cache/Textures/world-v1-%016llx.bin",(unsigned long long)fingerprint);
         preparedImages.clear();preparedImages.resize(g_abmp.size());
         if(cane_texture_etc::loadBundle(bundle,fingerprint,preparedImages)) {
+            startEtcBg(fingerprint,bundle,g_abmp.size(),&preparedImages);
             progress(unsigned(g_abmp.size()),unsigned(g_abmp.size()));
             std::fprintf(stderr,"Texture cache bundle loaded in %llu ms\n",(unsigned long long)(osGetTime()-start));return true;
         }
-        // A missing cache is normal on an ISO-only installation. Encoding
-        // every image here blocks startup and delays the pending cutscene.
-        // Keep original textures on cache misses; never require a CPU texture
-        // conversion pass before gameplay or movie playback can proceed.
+        // A missing cache is normal on a first visit. Start a low-priority
+        // background ETC1 encoder so gameplay/cutscenes start immediately while
+        // opaque textures progressively upgrade to VRAM ETC1 and persist on exit.
+        startEtcBg(fingerprint,bundle,g_abmp.size());
         progress(unsigned(g_abmp.size()),unsigned(g_abmp.size()));
-        std::fprintf(stderr,"Texture cache absent: using original textures without startup encoding\n");
+        std::fprintf(stderr,"Texture cache absent: using original textures with background ETC1\n");
         return true;
     }
     bool evictVramTexturesToBudget(size_t targetBudget) {
@@ -1821,6 +2072,12 @@ public:
         requested=std::clamp(requested,0,6);
         if(target && displayRequest==requested && gfxIs3D()==(displayMode==2 || displayMode==6) && gfxIsWide()==(displayMode==1))return;
         C3D_FrameSync();
+        for(auto& d:deferredTexDeletes) {
+            C3D_TexDelete(&d.tex);
+            if(d.inVram) {--vramTexCount;vramTextureBytes-=d.bytes;}
+            else {--fcramTexCount;fcramTextureBytes-=d.bytes;}
+        }
+        deferredTexDeletes.clear();
         if(postTarget) {C3D_RenderTargetDelete(postTarget);postTarget=nullptr;}
         if(postTextureReady) {C3D_TexDelete(&postTexture);postTextureReady=false;}
         if(target) {C3D_RenderTargetDetachOutput(target);C3D_RenderTargetDelete(target);target=nullptr;}
@@ -1847,10 +2104,11 @@ public:
             return true;
         };
         const auto allocate=[&]() {
-            target=C3D_RenderTargetCreate(displayMode==6?480:240,displayMode==1?800:400,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
+            const GPU_COLORBUF colorFmt=(displayMode==2 || displayMode==6)?GPU_RB_RGB565:GPU_RB_RGBA8;
+            target=C3D_RenderTargetCreate(displayMode==6?480:240,displayMode==1?800:400,colorFmt,GPU_RB_DEPTH24_STENCIL8);
             if(!target)return false;
             if(displayMode==2 || displayMode==6) {
-                rightTarget=C3D_RenderTargetCreate(displayMode==6?480:240,400,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
+                rightTarget=C3D_RenderTargetCreate(displayMode==6?480:240,400,colorFmt,GPU_RB_DEPTH24_STENCIL8);
                 if(!rightTarget) {C3D_RenderTargetDelete(target);target=nullptr;return false;}
             }
             if(!allocatePostTarget()) {
@@ -1874,8 +2132,9 @@ public:
                 if(!allocate())throw std::runtime_error("Native render target allocation failed");
             }
         }
+        gfxSetScreenFormat(GFX_TOP,(displayMode==2 || displayMode==6)?GSP_RGB565_OES:GSP_BGR8_OES);
         gfxSetWide(displayMode==1);if(displayMode!=1)gfxSet3D(displayMode==2 || displayMode==6);
-        const u32 transfer=GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)|GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8)|GX_TRANSFER_SCALING(displayMode==6?GX_TRANSFER_SCALE_X:GX_TRANSFER_SCALE_NO);
+        const u32 transfer=topTargetTransferFor(displayMode);
         C3D_RenderTargetSetOutput(target,GFX_TOP,GFX_LEFT,transfer);
         if(rightTarget)C3D_RenderTargetSetOutput(rightTarget,GFX_TOP,GFX_RIGHT,transfer);
         g_gl.renderWidth=displayMode==1?800:400;
@@ -1958,11 +2217,12 @@ public:
         gfxSetWide(true);
         C3D_RenderTarget* wt=C3D_RenderTargetCreate(240,800,GPU_RB_RGBA8,-1);
         if(wt) {
-            C3D_RenderTargetSetOutput(wt,GFX_TOP,GFX_LEFT,GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)|GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8));
+            const u32 outFmt=(displayMode==2 || displayMode==6)?GX_TRANSFER_FMT_RGB565:GX_TRANSFER_FMT_RGB8;
+            C3D_RenderTargetSetOutput(wt,GFX_TOP,GFX_LEFT,GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)|GX_TRANSFER_OUT_FORMAT(outFmt));
             return wt;
         }
         gfxSetWide(false);
-        C3D_RenderTargetSetOutput(target,GFX_TOP,GFX_LEFT,GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)|GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8));
+        C3D_RenderTargetSetOutput(target,GFX_TOP,GFX_LEFT,topTargetTransferFor(displayMode));
         wideActive=false;
         return nullptr;
     }
@@ -1972,7 +2232,7 @@ public:
         C3D_RenderTargetDelete(wt);
         wt=nullptr;
         gfxSetWide(false);
-        C3D_RenderTargetSetOutput(target,GFX_TOP,GFX_LEFT,GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)|GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8));
+        C3D_RenderTargetSetOutput(target,GFX_TOP,GFX_LEFT,topTargetTransferFor(displayMode));
     }
     void drawMovieQuad(C3D_RenderTarget* drawTarget,bool isWideTarget,float displayW,const Vertex* vertices,C3D_Tex* tex,bool syncDraw=true) {
         C3D_Mtx ortho;Mtx_OrthoTilt(&ortho,0,displayW,240,0,0,1,true);ortho.r[2]=FVec4_New(0,0,0,-.5f);
@@ -2194,6 +2454,7 @@ public:
             for(auto& map:shadowMaps) {if(map.target)C3D_RenderTargetDelete(map.target);if(map.texture.data)C3D_TexDelete(&map.texture);map={};}
             shadowSize=CaneShadowSize3ds();
         }
+        drainEtcUpgrades();
         u64 beginTick=svcGetSystemTick();
         u64 begin=osGetTime();++frame;slot^=1;
         for(int i=0;i<RP_Max;++i) {phaseBuckets[i].clear();staticBatches[i].clear();mergedDraws[i].clear();}
@@ -2316,8 +2577,8 @@ public:
                 const glm::vec4 center=mvp*glm::vec4(glob.posCenter,1);
                 if(std::isfinite(radius) && radius>0 && std::isfinite(center.w) && center.w>radius) {
                     const float pixels=2.f*radius*projPixelScale/(center.w-radius);
-                    if(pixels<20.f) {++outlineLodSkipped;continue;}
-                    if(pixels<64.f) {minLinePixels=1.25f;++outlineLodReduced;}
+                    if(pixels<28.f) {++outlineLodSkipped;continue;}
+                    if(pixels<96.f) {minLinePixels=1.75f;++outlineLodReduced;}
                 }
             }
             uint32_t* celSlot=celCacheMap.find(packet.pglob);
@@ -2354,15 +2615,21 @@ public:
         packetGcIdx.assign(canePackets.size(),~0u);
         uint8_t casterHasPacket[4]{};
         unsigned liveLightSkipped=0;
+        const bool stereoFillBoost=(displayMode==2 || displayMode==6) && osGet3DSliderState()>0.001f;
+        const float oneTexPx=stereoFillBoost?120.0f:72.0f;
+        const float distantAnimPx=stereoFillBoost?96.0f:72.0f;
+        const float cutoutBatchPx=stereoFillBoost?120.0f:64.0f;
         for(size_t pi=0;pi<canePackets.size();++pi) {
             const auto& packet=canePackets[pi];
             const auto& glob=*packet.pglob;const auto& asubs=glob.asubglob;
             if(asubs.empty())continue;
+            bool packetIsCaster=false;
             for(size_t m=0;m<caneCasters.size();++m) {
-                if(static_cast<const ALO*>(caneCasters[m].owner)==packet.palo) {casterHasPacket[m]=1;break;}
+                if(static_cast<const ALO*>(caneCasters[m].owner)==packet.palo) {casterHasPacket[m]=1;packetIsCaster=true;break;}
             }
             const bool activePose=hasActivePose(packet);
             float cachedScale=-1.0f;
+            float packetScreenPx=-1.0f;
             int packetForceOneTex=-1;
             uint32_t packetBoneOff=0,packetBoneCount=0;bool packetBonesBuilt=false;
             bool anyStaticSub=false;
@@ -2375,21 +2642,26 @@ public:
                     const glm::mat3 r(packet.model);
                     cachedScale=std::max({glm::length(r[0]),glm::length(r[1]),glm::length(r[2])});
                 }
+                if(packetScreenPx<0.0f) {
+                    if(!packet.tv && packet.palo!=g_pjt && g_ui.uis==UIS_Playing) {
+                        packetScreenPx=estimateScreenPx(packet.model,glob.posCenter,glob.sRadius*cachedScale);
+                    } else {
+                        packetScreenPx=1000.0f;
+                    }
+                }
                 const auto& set=packet.palo->globset;
                 const bool hasSkin=sub.cibnd>0 && set.cbnd>0 && !set.boneMatrices.empty();
                 const bool doLight=sub.pshd && sub.pshd->shdk==SHDK_ThreeWay;
                 bool subForceOneTex=false;
                 if(doLight && !sub.pshd->atex.empty()) {
                     if(packetForceOneTex<0) {
-                        if(!packet.tv && packet.palo!=g_pjt && g_ui.uis==UIS_Playing) {
-                            packetForceOneTex=(estimateScreenPx(packet.model,glob.posCenter,glob.sRadius*cachedScale)<48.0f)?1:0;
-                        } else {
-                            packetForceOneTex=0;
-                        }
+                        packetForceOneTex=(packetScreenPx<oneTexPx)?1:0;
                     }
                     subForceOneTex=(packetForceOneTex>0);
                 }
-                if(isLiveLightOnly(packet,sub,activePose)) {
+                const bool liveOnly=isLiveLightOnly(packet,sub,activePose);
+                const bool distantAnim=!liveOnly && !packet.tv && packet.palo!=g_pjt && !packetIsCaster && g_ui.uis==UIS_Playing && packetScreenPx<distantAnimPx;
+                if(liveOnly || distantAnim) {
                     const LiveKey lk{&sub,packet.palo};
                     LiveEntry& le=liveLightCache[lk];
                     if(le.seenThisFrame==frame) {
@@ -2428,13 +2700,36 @@ public:
                             }
                         }
                         if(le.verts[0] && le.verts[1]) {
-                            const bool moved=(le.lastRelightFrame==0) || std::memcmp(&le.model,&packet.model,sizeof(glm::mat4))!=0;
-                            const bool parityHit=(((uintptr_t(&sub)>>4)&1u)==(frame&1u));
-                            const bool needRelight=moved || (frame-le.lastRelightFrame>=2u) || parityHit;
+                            bool needRelight=false;
+                            if(liveOnly) {
+                                const bool moved=(le.lastRelightFrame==0) ||
+                                    glm::distance2(glm::vec3(packet.model[3]),glm::vec3(le.model[3]))>256.0f ||
+                                    glm::dot(glm::vec3(packet.model[0]),glm::vec3(le.model[0]))<0.996f*glm::length2(glm::vec3(packet.model[0])) ||
+                                    glm::dot(glm::vec3(packet.model[1]),glm::vec3(le.model[1]))<0.996f*glm::length2(glm::vec3(packet.model[1]));
+                                const bool parityHit=((((uintptr_t(&sub)>>4)+frame)%3u)==0u);
+                                needRelight=moved || (frame-le.lastRelightFrame>=3u) || parityHit;
+                            } else {
+                                // Distant non-player animated actor: 15 Hz staggered skinning & lighting.
+                                needRelight=(le.lastRelightFrame==0) || (frame-le.lastRelightFrame>=2u) ||
+                                    ((((uintptr_t(packet.palo)>>4)+frame)&1u)==0u);
+                            }
                             liveDecisions.push_back({uint32_t(pi),uint32_t(si),true,needRelight});
                             if(needRelight) {
+                                uint32_t bOff=0,bCnt=0;
+                                if(hasSkin && doLight) {
+                                    if(!packetBonesBuilt) {
+                                        const glm::mat3 normalMat(packet.model);
+                                        packetBoneOff=uint32_t(allBoneNormMats.size());
+                                        packetBoneCount=uint32_t(set.boneMatrices.size());
+                                        allBoneNormMats.reserve(allBoneNormMats.size()+packetBoneCount);
+                                        for(size_t b=0;b<set.boneMatrices.size();++b)
+                                            allBoneNormMats.push_back(normalMat*glm::mat3(set.boneMatrices[b]));
+                                        packetBonesBuilt=true;
+                                    }
+                                    bOff=packetBoneOff;bCnt=packetBoneCount;
+                                }
                                 const uint8_t writeSlot=le.curSlot^1u;
-                                animJobs.push_back({uint32_t(pi),uint32_t(si),0,0,0,cachedScale,0,false,subForceOneTex,-1,-1,-1,le.verts[writeSlot],lk,writeSlot});
+                                animJobs.push_back({uint32_t(pi),uint32_t(si),0,bOff,bCnt,cachedScale,0,false,subForceOneTex,-1,-1,-1,le.verts[writeSlot],lk,writeSlot});
                                 le.model=packet.model;le.curSlot=writeSlot;le.lastRelightFrame=frame;
                                 if(le.chunk[writeSlot]>=0) {
                                     auto& lc=localChunks[le.chunk[writeSlot]];
@@ -2496,11 +2791,15 @@ public:
             casterPoseHash[m]=hashCasterState(caster.owner);
             bool need=true;
             if(map.valid && map.target && map.lastOwner==caster.owner && std::abs(map.lastAlpha-casterAlpha[m])<1e-4f) {
-                if(std::memcmp(&map.lastProjection,&casterProj[m],sizeof(glm::mat4))==0 && casterPoseHash[m]==map.lastPoseHash) {
+                bool projSame=true;
+                const float* pa=&map.lastProjection[0][0];
+                const float* pb=&casterProj[m][0][0];
+                for(int k=0;k<16;++k)if(std::abs(pa[k]-pb[k])>1e-4f) {projSame=false;break;}
+                if(projSame && casterPoseHash[m]==map.lastPoseHash) {
                     need=false;
                 } else if(static_cast<const ALO*>(caster.owner)!=g_pjt &&
                           (frame-map.lastUpdateFrame)<2u &&
-                          glm::distance2(g_pcm->pos,glm::vec3(caster.model[3]))>1440000.0f &&
+                          glm::distance2(g_pcm->pos,glm::vec3(caster.model[3]))>640000.0f &&
                           std::abs(casterProj[m][3][0]-map.lastProjection[3][0])<0.25f &&
                           std::abs(casterProj[m][3][1]-map.lastProjection[3][1])<0.25f) {
                     need=false;
@@ -2648,8 +2947,9 @@ public:
                     } else if(!gc.anyWorldBaked && std::memcmp(&gc.model,&packet.model,sizeof(glm::mat4))!=0) {
                         gc.flipped=isFlipped();needStaticMoveCheck=true;
                         glm::vec3 d=glm::vec3(packet.model[3])-glm::vec3(gc.model[3]);
-                        shouldReshadeMoved=(glm::dot(d,d)>4096.0f || (((uintptr_t(&glob)*2654435761u)>>27)==(frame&31)));
-                        if(!shouldReshadeMoved) {
+                        const bool wantsReshade=(glm::dot(d,d)>16384.0f || (((uintptr_t(&glob)*2654435761u)>>26)==(frame&63)));
+                        shouldReshadeMoved=wantsReshade && (movedFlattens<12u);
+                        if(!wantsReshade) {
                             bool anyThreeWay=false;
                             for(const auto& sub:asubs)if(sub.pshd && sub.pshd->shdk==SHDK_ThreeWay) {anyThreeWay=true;break;}
                             if(!anyThreeWay)gc.model=packet.model;
@@ -2673,8 +2973,7 @@ public:
                 bool subWorldBaked=false;
                 if(animated(packet,sub,activePose)) {
                     LiveDecision ld{};
-                    if(isLiveLightOnly(packet,sub,activePose) &&
-                       liveDecCursor<liveDecisions.size() &&
+                    if(liveDecCursor<liveDecisions.size() &&
                        liveDecisions[liveDecCursor].packetIdx==pi &&
                        liveDecisions[liveDecCursor].subIdx==si) {
                         ld=liveDecisions[liveDecCursor++];
@@ -2817,7 +3116,7 @@ public:
                         if(isCutoutPhase && !batchableCutout && packet.pglob->fTransluscentSort &&
                            !packet.tv && packet.palo!=g_pjt && g_ui.uis==UIS_Playing &&
                            packet.darken>=0.999f && packet.alpha>=0.999f &&
-                           estimateScreenPxWorld(sc.worldCenter,sc.worldRadius)<40.0f) {
+                           estimateScreenPxWorld(sc.worldCenter,sc.worldRadius)<cutoutBatchPx) {
                             batchableCutout=true;
                         }
                         uint16_t bKey=0xFFFFu;
@@ -3000,7 +3299,7 @@ public:
                 if(dynamicOffset(draws[first])==size_t(-1)) {++first;continue;}
                 size_t end=first+1;
                 while(end<draws.size() && sameTransform(draws[first],draws[end]) && dynamicOffset(draws[end])!=size_t(-1))++end;
-                if(end-first>1)std::stable_sort(draws.begin()+first,draws.begin()+end,[](const Draw& a,const Draw& b) {
+                if(end-first>1)std::sort(draws.begin()+first,draws.begin()+end,[](const Draw& a,const Draw& b) {
                     if(a.flipped!=b.flipped)return a.flipped<b.flipped;
                     if(a.texMode!=b.texMode)return a.texMode<b.texMode;
                     if(a.tex0!=b.tex0)return std::less<C3D_Tex*>{}(a.tex0,b.tex0);
@@ -3053,7 +3352,7 @@ public:
                         } else if(d.material->pglob) {
                             scale=d.material->pglob->rSubglobRadius;
                         }
-                        if(estimateScreenPx(d.material->model,d.sub->posCenter,d.sub->sRadius*scale)<40.0f)
+                        if(estimateScreenPx(d.material->model,d.sub->posCenter,d.sub->sRadius*scale)<cutoutBatchPx)
                             binaryCutout=true;
                     }
                     if(binaryCutout)d.kind=DrawKind::BinaryCutout;
@@ -3227,8 +3526,10 @@ public:
             });
         }
         auto& transBucket=phaseBuckets[RP_Translucent];
-        if(transBucket.size()>1)std::stable_sort(transBucket.begin(),transBucket.end(),[](const Draw& a,const Draw& b) {
-            return a.distance>b.distance;
+        if(transBucket.size()>1)std::sort(transBucket.begin(),transBucket.end(),[](const Draw& a,const Draw& b) {
+            if(a.distance!=b.distance)return a.distance>b.distance;
+            if(a.mvpIdx!=b.mvpIdx)return a.mvpIdx<b.mvpIdx;
+            return a.sub<b.sub;
         });
         pk[7]=svcGetSystemTick();
         u64 tMesh=osGetTime();
@@ -3872,6 +4173,7 @@ public:
                 if(h.layer==CaneHudLayer::Health)health+=h.count;
                 if(h.layer==CaneHudLayer::Dialogue) {dialogue+=h.count;if(h.tv)++portraits;}
             }
+            const double invUpd=g_caneUpdateSwProf.calls?(1.0/(268111.856*double(g_caneUpdateSwProf.calls))):0.0;
             std::fprintf(stderr,
                 "Native render savings: animated-draws=%u per-eye outline-small=%u outline-reduced=%u shadows-skipped=%u live-skip=%u\n"
                 "Native effects: particles=%u shadow-maps=%u receivers=%u shadow-volumes=%lu\n"
@@ -3879,6 +4181,7 @@ public:
                 "Native binocular UI: state=%d portraits=%u vertices=%u\n"
                 "Bottom HUD: active=%d coins=%u health=%u dialogue=%u portraits=%u startup=%d\n"
                 "Texture memory: vram=%lu/%luKiB linear=%luKiB ETC1=%u saved=%luKiB targets=%dKiB shadows=%uKiB\n"
+                "UpdateSw ms: real=%.2f objs=%.2f xp=%.2f solve=%.2f post=%.2f tail=%.2f (n=%u)\n"
                 "Profile ms: upd=%.1f sw=%lu prep=%lu begin=%lu draw=%lu end=%lu dynVerts=%lu draws=%u merged=%u calls=%u flat=%u/%u/%u | ui=%.1f blots=%.1f setup=%.1f w1=%.1f shset=%.1f w2=%.1f fin=%.1f wk=[%u:%.1f,%u:%.1f] vram=%u/%u\n",
                 animatedDrawsSaved,outlineLodSkipped,outlineLodReduced,shadowMapsSkipped,liveLightSkipped,
                 particles,unsigned(shadowPasses.size()),overlayVertices/3,(unsigned long)phaseBuckets[RP_ProjVolume].size(),
@@ -3886,7 +4189,9 @@ public:
                 int(g_binoc.binocs),unsigned(tvDraws.size()),hudVertexCount,
                 int(caneBottomActive),coins,health,dialogue,portraits,int(caneStartupPresentation),
                 (unsigned long)(vramTextureBytes/1024),(unsigned long)(vramTextureBudget(displayMode)/1024),(unsigned long)(fcramTextureBytes/1024),etcTexCount,(unsigned long)(textureSavedBytes/1024),displayMode==0?750:displayMode==3?3822:displayMode==6?3000:1500,unsigned(std::count_if(std::begin(shadowMaps),std::end(shadowMaps),[](const ShadowMap& map){return map.texture.data!=nullptr;}))*shadowSize*shadowSize*6/1024,
+                double(g_caneUpdateSwProf.real)*invUpd,double(g_caneUpdateSwProf.objs)*invUpd,double(g_caneUpdateSwProf.xp)*invUpd,double(g_caneUpdateSwProf.solve)*invUpd,double(g_caneUpdateSwProf.post)*invUpd,double(g_caneUpdateSwProf.tail)*invUpd,g_caneUpdateSwProf.calls,
                 double(updateMs),(unsigned long)(tSw-t0),(unsigned long)(tMesh-tSw),(unsigned long)(tBegin-tMesh),(unsigned long)(tDrawEnd-tBegin),(unsigned long)(tEnd-tDrawEnd),(unsigned long)used,totalDraws,mergedCallCount,drawCalls,animFlattens,movedFlattens,newFlattens,double(pk[1]-pk[0])/268111.856,double(pk[2]-pk[1])/268111.856,double(pk[3]-pk[2])/268111.856,double(pk[4]-pk[3])/268111.856,double(pk[5]-pk[4])/268111.856,double(pk[6]-pk[5])/268111.856,double(pk[7]-pk[6])/268111.856,workerCount>0?workers[0].jobsDone:0u,workerCount>0?double(workers[0].busyTicks)/268111.856:0.0,workerCount>1?workers[1].jobsDone:0u,workerCount>1?double(workers[1].busyTicks)/268111.856:0.0,vramTexCount,vramTexCount+fcramTexCount);
+            g_caneUpdateSwProf={};
         }
         return packetCount;
     }
@@ -3895,6 +4200,7 @@ public:
         caneLoadingText=text;caneLoading=true;draw();C3D_FrameSync();caneLoading=false;
     }
     void resetWorld() {
+        stopEtcBg(true);
         C3D_FrameSync();
         for(auto& wc:worldChunks)if(wc.vertices)linearFree(wc.vertices);
         worldChunks.clear();worldChunks.shrink_to_fit();
@@ -3915,6 +4221,8 @@ public:
         celCachePool.clear();celCacheMap.clear(true);
         meshBytes=0;vramTexCount=0;fcramTexCount=0;etcTexCount=0;vramTextureBytes=fcramTextureBytes=textureSavedBytes=0;
         C3D_TexBind(0,&white);C3D_TexBind(1,&white);C3D_TexBind(2,&white);
+        for(auto& d:deferredTexDeletes)C3D_TexDelete(&d.tex);
+        deferredTexDeletes.clear();
         for(auto& item:textures)if(item.loaded)C3D_TexDelete(&item.tex);
         if(newButtonTexture.data)C3D_TexDelete(&newButtonTexture);newButtonTexture={};buttonImage=-1;
         for(auto& map:shadowMaps) {if(map.target)C3D_RenderTargetDelete(map.target);if(map.texture.data)C3D_TexDelete(&map.texture);map={};}
@@ -3932,6 +4240,7 @@ public:
         CaneClearHudPool();frame=0;
     }
     ~CaneRuntimeGraphics() {
+        stopEtcBg(true);
         if(started)C3D_FrameSync();
         caneBottomAvailable=caneBottomActive=false;
         if(bottomConsole && !bottomConsoleShadow.empty()) {
@@ -3958,5 +4267,6 @@ public:
         if(movieShader)DVLB_Free(movieShader);
         C3D_TexDelete(&white);
         if(programStarted)shaderProgramFree(&program);if(shader)DVLB_Free(shader);C3D_Fini();
+        gfxSetScreenFormat(GFX_TOP,GSP_BGR8_OES);
     }
 };
